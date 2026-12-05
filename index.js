@@ -1963,6 +1963,7 @@ async function openGallery(avatarId) {
             </div>
             <div class="pg-export menu_button fa-solid fa-file-export" role="button"></div>
             <div class="pg-import menu_button fa-solid fa-file-import" role="button"></div>
+            <div class="pg-close menu_button fa-solid fa-xmark" role="button"></div>
         </div>
         <div class="pg-replace-note displayNone"></div>
         <div class="pg-grid"></div>
@@ -1991,6 +1992,8 @@ async function openGallery(avatarId) {
     container.querySelector('.pg-export').setAttribute('aria-label', t`Export this gallery`);
     container.querySelector('.pg-import').title = t`Import a gallery file into this persona`;
     container.querySelector('.pg-import').setAttribute('aria-label', t`Import a gallery file`);
+    container.querySelector('.pg-close').title = t`Close the gallery`;
+    container.querySelector('.pg-close').setAttribute('aria-label', t`Close the gallery`);
     container.querySelector('.pg-locks-label').textContent = t`Pin the current image to:`;
     container.querySelector('.pg-hint').textContent =
         t`Click an image to make it this persona's avatar. Drag images to arrange them. Drop image files here to add them.`;
@@ -2085,6 +2088,10 @@ async function openGallery(avatarId) {
             activeGallery = null;
         },
     });
+
+    // On a phone the popup fills the screen, which leaves SillyTavern's own close button
+    // half off the top corner and no backdrop to tap, so the gallery brings its own.
+    container.querySelector('.pg-close').addEventListener('click', () => popup.complete(POPUP_RESULT.CANCELLED));
 
     await renderGallery(container, avatarId);
     await popup.show();

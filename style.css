@@ -12,6 +12,44 @@
     border-bottom: 1px solid var(--SmartThemeBorderColor);
 }
 
+/* The gallery's own close button, for screens where the popup fills the viewport and
+   SillyTavern's corner button ends up half off the edge. Same breakpoint as ST's mobile styles. */
+.persona-gallery-popup .pg-close {
+    display: none;
+}
+
+@media screen and (max-width: 1000px) {
+    .persona-gallery-popup .pg-close {
+        display: flex;
+        align-items: center;
+        justify-content: center;
+        min-width: 36px;
+        min-height: 36px;
+    }
+
+    /* First row: avatar, name, close. The gallery's other buttons wrap to a row of their own. */
+    .persona-gallery-popup .pg-header .pg-heading {
+        flex: 1 1 calc(100% - 48px - 36px - 30px);
+    }
+
+    .persona-gallery-popup .pg-header > .menu_button:not(.pg-close) {
+        order: 1;
+    }
+
+    .popup:has(.persona-gallery-popup) .popup-button-close {
+        display: none !important;
+    }
+
+    /* Keeps the close button in reach after scrolling down a long gallery. */
+    .persona-gallery-popup .pg-header {
+        position: sticky;
+        top: 0;
+        z-index: 3;
+        padding-top: 4px;
+        background-color: var(--SmartThemeBlurTintColor);
+    }
+}
+
 .persona-gallery-popup .pg-current-avatar {
     width: 48px;
     height: 48px;
