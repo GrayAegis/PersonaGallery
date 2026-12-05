@@ -27,6 +27,8 @@ it, so you can switch without leaving the chat.
 
 - **Click** it for a small menu of the current persona's images. Pick one and it applies
   immediately; the one in use is outlined in gold. The last entry opens the full gallery.
+  Once you have starred any images, the menu shows only the starred ones. See
+  [Large galleries](#large-galleries).
 - **Shift-click** it to jump straight to the next image.
 - Escape or a click anywhere else closes the menu.
 
@@ -37,6 +39,12 @@ Inside the gallery:
 - Each image is labelled with the file name it arrived under. The tag icon changes that label,
   and the label is what the slash commands match on.
 - The bin icon removes the image from the gallery folder without touching the persona.
+- The star marks an image for the chat bar menu, and the folder icon moves it to a group. See
+  [Large galleries](#large-galleries).
+- On a touch screen, and in the small-tile view, the tag, folder and bin icons are replaced by a
+  three-dot button on the label bar, which lists the same actions.
+- On a phone-sized screen the gallery fills the screen and has its own close button at the top
+  right.
 - The lines icon beside each label opens that image's description, which you can write yourself
   or have a vision model write. See [Image descriptions](#image-descriptions).
 - Drag a tile to move it. See [Arranging images](#arranging-images).
@@ -84,11 +92,37 @@ first when the whole gallery is sent to the model. Images added afterwards go at
 the start if the gallery order setting is newest first. **Back to date order**, under the image
 count, forgets the arrangement.
 
+## Large galleries
+
+Three things keep a gallery of dozens of images manageable.
+
+**Stars.** Click the star on a tile to star that image. As soon as one image is starred, the
+chat bar menu lists only the starred ones, in gallery order, and its last entry still opens the
+whole gallery. With nothing starred the menu lists every image, as before. Shift-click cycling
+and the slash commands still go through every image.
+
+**Groups.** **New group** under the gallery heading makes a named group, such as Casual or
+Combat. Put an image in a group with its folder icon, or drag it into the group's section. Each
+group is a section with a heading: click the heading to fold it shut, and use the icons on its
+right to move it up or down, rename it or remove it. Removing a group leaves its images in the
+gallery, ungrouped. The chips above the sections show one group on its own. Groups also set the
+gallery order: images run group by group, with ungrouped ones last, and the numbers on the tiles
+follow that.
+
+**Small tiles.** The grid button at the top right switches between large and small tiles. Small
+tiles fit four across on a phone. The choice applies to every persona's gallery.
+
+The gallery and both menus show small copies of the images, not the full files, so a large
+gallery opens quickly on a phone. A copy is made when an image is added. For images that were
+already in the gallery, or dropped into the folder by hand, the copies are made the first time
+the gallery or the chat bar menu is opened after that, so that first opening still loads the
+full files.
+
 ## Exporting and importing
 
 The export button at the top right of the gallery saves the persona's whole gallery as one
-`.json` file. It holds every image along with its label and description, the order, and the
-default and character pins. Use it to back a persona up, or to move it to another SillyTavern.
+`.json` file. It holds every image along with its label and description, its group and star, the
+order, and the default and character pins. Use it to back a persona up, or to move it to another SillyTavern.
 Chat pins, and the image each of your messages keeps, are stored in the chat files and travel
 with those instead.
 
@@ -96,7 +130,8 @@ The import button reads such a file into the persona whose gallery is open, afte
 Images keep their file names, so messages in moved chats find their images again. The exception
 is a name already used in this gallery by a different picture, in which case the incoming one is
 renamed. An image already here under the same name, byte for byte, is not added twice, so
-importing the same file again only refreshes labels and descriptions. Pins from the file only
+importing the same file again only refreshes labels and descriptions. Groups arrive by name, and
+an image that is already in a group here stays in it. Pins from the file only
 fill in what this gallery has not set itself, and the avatar is left as it is until you click an
 image.
 
@@ -255,9 +290,12 @@ else, use **Describe all** first.
 ## Where things are stored
 
 Images go in your user data folder under `user/images/persona-gallery-<avatar file name>/`.
-You can drop files in there by hand and they show up in the gallery. Labels, descriptions and the
-record of which image is active live in `settings.json` under
+You can drop files in there by hand and they show up in the gallery. Labels, descriptions, groups,
+stars and the record of which image is active live in `settings.json` under
 `extension_settings.personaGallery`, so they travel with a settings backup.
+
+The small copies the gallery shows are kept in `user/images/pg-thumbs-<avatar file name>/`. They
+are made again whenever one is missing, so that folder can be deleted at any time.
 
 Deleting a persona in SillyTavern clears its labels and descriptions but leaves the image folder, so nothing is
 lost by accident. Delete the folder yourself if you want the files gone.

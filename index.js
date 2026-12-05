@@ -55,6 +55,8 @@ const defaultSettings = {
     describePrompt: '',
     /** Each message you send keeps showing the image your persona had at the time. */
     messageImages: true,
+    /** Show the gallery as small tiles, so more of a large gallery fits on screen. */
+    compactGrid: false,
 };
 
 /** Used when the description prompt setting is left empty. */
@@ -69,6 +71,15 @@ const RESULT_CLEAR_MESSAGE_IMAGE = 1002;
 /** Macro that puts descriptions where the user writes it, rather than on the last user message. */
 const LOOK_MACRO = 'galleryLook';
 
+/** Folder prefix for the small copies the gallery and menus show instead of the full files. */
+const THUMB_FOLDER_PREFIX = 'pg-thumbs';
+
+/** Longest edge of a thumbnail, in pixels. Tiles are at most a couple of hundred pixels wide. */
+const THUMB_EDGE = 600;
+
+/** Group value for images that are in no group. */
+const UNGROUPED = '';
+
 /** Sanitized folder names, keyed by avatar id, so we don't re-ask the server on every render. */
 const folderNameCache = new Map();
 
@@ -76,9 +87,15 @@ const folderNameCache = new Map();
  * Folder listings by avatar id, so sending images does not cost a request per generation.
  * Anything that changes a folder from inside the extension forgets its entry; opening the
  * gallery reads fresh so files dropped into the folder by hand are picked up.
- * @type {Map<string, { files: string[], folder: string }>}
+ * @type {Map<string, { files: string[], folder: string, thumbFolder: string, thumbs: Set<string> }>}
  */
 const galleryListings = new Map();
+
+/** Gallery paths whose thumbnail is being made right now, so two renders do not both make it. */
+const thumbsInFlight = new Set();
+
+/** Gallery paths whose thumbnail could not be made or found again, so they are not retried all session. */
+const thumbFailures = new Set();
 
 /** The gallery popup that is currently open, so slash commands can refresh it. */
 let activeGallery = null;
@@ -139,6 +156,9 @@ let renderedLook = null;
  * @property {string} file File name inside the gallery folder.
  * @property {string} url Path relative to the user data root.
  * @property {string} label Human-readable label, or an empty string.
+ * @property {string} [thumb] Path of a small copy to display, or the image itself when there is none yet.
+ * @property {string} [group] Name of the group the image is in, or an empty string.
+ * @property {boolean} [favorite] Whether the image is starred for the chat bar menu.
  */
 
 /**
@@ -199,6 +219,24 @@ function getMeta(avatarId) {
         meta.descriptions = {};
     }
 
+    // Starred images, the ones the chat bar menu shows.
+    if (!Array.isArray(meta.favorites)) {
+        meta.favorites = [];
+    }
+
+    // Group names in display order, which image is in which, and which are folded shut.
+    if (!Array.isArray(meta.groups)) {
+        meta.groups = [];
+    }
+
+    if (!meta.groupOf || typeof meta.groupOf !== 'object') {
+        meta.groupOf = {};
+    }
+
+    if (!Array.isArray(meta.collapsed)) {
+        meta.collapsed = [];
+    }
+
     return meta;
 }
 
@@ -219,8 +257,7 @@ function rawFolderName(avatarId) {
  * @param {string} avatarId
  * @returns {Promise<string>}
  */
-async function resolveFolderName(avatarId) {
-    const raw = rawFolderName(avatarId);
+async function resolveFolderName(avatarId, raw = rawFolderName(avatarId)) {
 
     if (folderNameCache.has(raw)) {
         return folderNameCache.get(raw);
@@ -264,16 +301,25 @@ async function listGallery(avatarId, { fresh = false } = {}) {
 
         const files = await response.json();
         const folder = await resolveFolderName(avatarId);
+        const thumbFolder = await resolveFolderName(avatarId, rawThumbFolderName(avatarId));
+        const thumbs = new Set(await listThumbs(avatarId));
 
         // Files can be removed from the folder by hand, so drop labels, descriptions and
         // order entries that no longer point anywhere.
         const orphanLabels = Object.keys(meta.labels).filter(file => !files.includes(file));
         const orphanDescriptions = Object.keys(meta.descriptions).filter(file => !files.includes(file));
         const orphanOrder = Array.isArray(meta.order) && meta.order.some(file => !files.includes(file));
+        const orphanGroups = Object.keys(meta.groupOf).filter(file => !files.includes(file));
+        const orphanFavorites = meta.favorites.some(file => !files.includes(file));
 
-        if (orphanLabels.length || orphanDescriptions.length || orphanOrder) {
+        if (orphanLabels.length || orphanDescriptions.length || orphanOrder || orphanGroups.length || orphanFavorites) {
             orphanLabels.forEach(file => delete meta.labels[file]);
             orphanDescriptions.forEach(file => delete meta.descriptions[file]);
+            orphanGroups.forEach(file => delete meta.groupOf[file]);
+
+            if (orphanFavorites) {
+                meta.favorites = meta.favorites.filter(file => files.includes(file));
+            }
 
             if (orphanOrder) {
                 meta.order = meta.order.filter(file => files.includes(file));
@@ -285,7 +331,19 @@ async function listGallery(avatarId, { fresh = false } = {}) {
         listing = {
             files: files.filter(file => ALLOWED_EXTENSIONS.includes(String(file).split('.').pop().toLowerCase())),
             folder,
+            thumbFolder,
+            thumbs,
         };
+
+        // Thumbnails whose image was removed from the folder by hand have nothing to show.
+        const wanted = new Set(listing.files.flatMap(file => thumbNames(file)));
+
+        for (const thumb of thumbs) {
+            if (!wanted.has(thumb)) {
+                thumbs.delete(thumb);
+                deleteFile(`user/images/${thumbFolder}/${thumb}`);
+            }
+        }
 
         galleryListings.set(avatarId, listing);
     }
@@ -304,17 +362,355 @@ function getCachedGallery(avatarId) {
 }
 
 /**
- * @param {{ files: string[], folder: string }} listing
- * @param {{ labels: Record<string, string> }} meta
+ * @param {{ files: string[], folder: string, thumbFolder: string, thumbs: Set<string> }} listing
+ * @param {object} meta The persona's gallery record.
  * @returns {GalleryImage[]}
  */
 function imagesFromListing(listing, meta) {
-    // Labels and the order are read live so a change shows without another request.
-    return orderFiles(listing.files, meta.order).map(file => ({
-        file: file,
-        url: `user/images/${listing.folder}/${file}`,
-        label: meta.labels[file] || '',
-    }));
+    // Labels, groups and the order are read live so a change shows without another request.
+    const ordered = orderFiles(listing.files, meta.order);
+    const rank = new Map(meta.groups.map((name, index) => [name, index]));
+    const rankOf = file => rank.get(groupOfFile(meta, file)) ?? meta.groups.length;
+
+    // Groups sit together, in group order, with ungrouped images last, so the numbers on
+    // the tiles, the chat bar menu and cycling all follow what the gallery shows. The sort
+    // is stable, so inside a group the dragged or date order stands.
+    if (meta.groups.length) {
+        ordered.sort((a, b) => rankOf(a) - rankOf(b));
+    }
+
+    return ordered.map(file => {
+        const url = `user/images/${listing.folder}/${file}`;
+        const thumb = thumbNames(file).find(name => listing.thumbs.has(name));
+
+        return {
+            file: file,
+            url: url,
+            label: meta.labels[file] || '',
+            thumb: thumb ? `user/images/${listing.thumbFolder}/${thumb}` : url,
+            group: groupOfFile(meta, file),
+            favorite: meta.favorites.includes(file),
+        };
+    });
+}
+
+/**
+ * The group an image is in, ignoring a group name that no longer exists.
+ * @param {object} meta The persona's gallery record.
+ * @param {string} file
+ * @returns {string} The group name, or an empty string.
+ */
+function groupOfFile(meta, file) {
+    const group = meta.groupOf[file];
+    return typeof group === 'string' && meta.groups.includes(group) ? group : UNGROUPED;
+}
+
+/* -------------------------------------------------------------------------- */
+/*                                 Thumbnails                                 */
+/* -------------------------------------------------------------------------- */
+
+/**
+ * Name of the folder that holds a persona's thumbnails. It is separate from the gallery
+ * folder so thumbnails are never listed as gallery images.
+ * @param {string} avatarId
+ */
+function rawThumbFolderName(avatarId) {
+    return `${THUMB_FOLDER_PREFIX}-${avatarId}`;
+}
+
+/**
+ * Stem a thumbnail is saved under. SillyTavern's upload helper turns dots into
+ * underscores, so the name is built the same way and can be found again in a listing.
+ * @param {string} file Gallery file name.
+ */
+function thumbStem(file) {
+    return String(file).replace(/\./g, '_');
+}
+
+/**
+ * The names a gallery file's thumbnail can have: WebP where the browser can write it, JPEG otherwise.
+ * @param {string} file Gallery file name.
+ */
+function thumbNames(file) {
+    return [`${thumbStem(file)}.webp`, `${thumbStem(file)}.jpg`];
+}
+
+/**
+ * @param {string} avatarId
+ * @returns {Promise<string[]>} Thumbnail file names, or none if the folder could not be read.
+ */
+async function listThumbs(avatarId) {
+    try {
+        const response = await fetch('/api/images/list', {
+            method: 'POST',
+            headers: getRequestHeaders(),
+            body: JSON.stringify({ folder: rawThumbFolderName(avatarId), sortField: 'name', sortOrder: 'asc' }),
+        });
+
+        return response.ok ? await response.json() : [];
+    } catch {
+        return [];
+    }
+}
+
+/**
+ * Deletes a file under the user's images folder, quietly: used for thumbnails, which
+ * can always be made again.
+ * @param {string} path Path relative to the user data root.
+ */
+async function deleteFile(path) {
+    try {
+        await fetch('/api/images/delete', {
+            method: 'POST',
+            headers: getRequestHeaders(),
+            body: JSON.stringify({ path }),
+        });
+    } catch (error) {
+        console.debug('[Persona Gallery] Could not delete', path, error);
+    }
+}
+
+/**
+ * Draws a small copy of an image.
+ * @param {string} src A URL the page can load: a gallery path or an object URL.
+ * @returns {Promise<{ base64: string, extension: string }>}
+ */
+async function drawThumb(src) {
+    const image = new Image();
+    image.decoding = 'async';
+    image.src = src;
+    await image.decode();
+
+    const scale = Math.min(1, THUMB_EDGE / Math.max(image.naturalWidth, image.naturalHeight));
+    const canvas = document.createElement('canvas');
+    canvas.width = Math.max(1, Math.round(image.naturalWidth * scale));
+    canvas.height = Math.max(1, Math.round(image.naturalHeight * scale));
+    canvas.getContext('2d').drawImage(image, 0, 0, canvas.width, canvas.height);
+
+    // Browsers that cannot write WebP hand back a PNG instead, which would be no saving.
+    let dataUrl = canvas.toDataURL('image/webp', 0.82);
+    let extension = 'webp';
+
+    if (!dataUrl.startsWith('data:image/webp')) {
+        dataUrl = canvas.toDataURL('image/jpeg', 0.85);
+        extension = 'jpg';
+    }
+
+    return { base64: dataUrl.slice(dataUrl.indexOf(',') + 1), extension };
+}
+
+/**
+ * Makes and saves the thumbnail for one gallery file.
+ * @param {string} avatarId
+ * @param {string} file Gallery file name.
+ * @param {string} src A URL the page can load the full image from.
+ * @returns {Promise<boolean>} Whether a thumbnail is now stored under the expected name.
+ */
+async function saveThumb(avatarId, file, src) {
+    const key = `${avatarId}/${file}`;
+
+    if (thumbsInFlight.has(key) || thumbFailures.has(key)) {
+        return false;
+    }
+
+    thumbsInFlight.add(key);
+
+    try {
+        const { base64, extension } = await drawThumb(src);
+        const path = await saveBase64AsFile(base64, rawThumbFolderName(avatarId), thumbStem(file), extension);
+        const savedName = String(path).split('/').pop();
+
+        // A name the server changed would never be found again, so it would be remade on every open.
+        if (!thumbNames(file).includes(savedName)) {
+            thumbFailures.add(key);
+            return false;
+        }
+
+        galleryListings.get(avatarId)?.thumbs.add(savedName);
+        return true;
+    } catch (error) {
+        console.debug('[Persona Gallery] Could not make a thumbnail for', file, error);
+        thumbFailures.add(key);
+        return false;
+    } finally {
+        thumbsInFlight.delete(key);
+    }
+}
+
+/**
+ * Makes the thumbnails a gallery is still missing, in the background. Images already on
+ * screen keep showing the full file; the small copies are there from the next time on.
+ * @param {string} avatarId
+ * @param {GalleryImage[]} images
+ */
+function ensureThumbs(avatarId, images) {
+    const missing = images.filter(image => image.thumb === image.url && !thumbFailures.has(`${avatarId}/${image.file}`));
+
+    if (missing.length) {
+        runLimited(missing, 2, image => saveThumb(avatarId, image.file, image.url));
+    }
+}
+
+/* -------------------------------------------------------------------------- */
+/*                            Favourites and groups                           */
+/* -------------------------------------------------------------------------- */
+
+/**
+ * Stars or unstars an image. Starred images are the ones the chat bar menu shows.
+ * @param {string} avatarId
+ * @param {string} file
+ */
+function toggleFavorite(avatarId, file) {
+    const meta = getMeta(avatarId);
+
+    meta.favorites = meta.favorites.includes(file)
+        ? meta.favorites.filter(item => item !== file)
+        : [...meta.favorites, file];
+
+    saveSettingsDebounced();
+}
+
+/**
+ * Puts an image in a group, or in none.
+ * @param {string} avatarId
+ * @param {string} file
+ * @param {string} group A group name, or an empty string for no group.
+ */
+function setImageGroup(avatarId, file, group) {
+    const meta = getMeta(avatarId);
+
+    if (group && meta.groups.includes(group)) {
+        meta.groupOf[file] = group;
+    } else {
+        delete meta.groupOf[file];
+    }
+
+    saveSettingsDebounced();
+}
+
+/**
+ * Finds a group by name without minding case, so "Casual" and "casual" stay one group.
+ * @param {object} meta The persona's gallery record.
+ * @param {string} name
+ * @returns {string|null} The group's stored name.
+ */
+function findGroup(meta, name) {
+    const lower = String(name).trim().toLowerCase();
+    return meta.groups.find(group => group.toLowerCase() === lower) ?? null;
+}
+
+/**
+ * Asks for a name and adds a group.
+ * @param {string} avatarId
+ * @returns {Promise<string|null>} The group's name, or null if none was made.
+ */
+async function createGroup(avatarId) {
+    const value = await Popup.show.input(t`New group`, t`A name for the group, such as Casual or Combat.`);
+    const name = String(value ?? '').trim().slice(0, 40);
+
+    if (!name) {
+        return null;
+    }
+
+    const meta = getMeta(avatarId);
+    const existing = findGroup(meta, name);
+
+    if (existing) {
+        return existing;
+    }
+
+    meta.groups.push(name);
+    saveSettingsDebounced();
+    return name;
+}
+
+/**
+ * Asks for a new name for a group and moves its images over.
+ * @param {string} avatarId
+ * @param {string} group
+ * @returns {Promise<string|null>} The new name, or null if nothing changed.
+ */
+async function renameGroup(avatarId, group) {
+    const value = await Popup.show.input(t`Rename group`, null, group);
+    const name = String(value ?? '').trim().slice(0, 40);
+    const meta = getMeta(avatarId);
+
+    if (!name || name === group || !meta.groups.includes(group)) {
+        return null;
+    }
+
+    const clash = findGroup(meta, name);
+
+    if (clash && clash !== group) {
+        toastr.warning(t`There is already a group called ${clash}.`);
+        return null;
+    }
+
+    meta.groups = meta.groups.map(item => item === group ? name : item);
+    meta.collapsed = meta.collapsed.map(item => item === group ? name : item);
+
+    for (const [file, value] of Object.entries(meta.groupOf)) {
+        if (value === group) {
+            meta.groupOf[file] = name;
+        }
+    }
+
+    saveSettingsDebounced();
+    return name;
+}
+
+/**
+ * Removes a group. Its images stay in the gallery, in no group.
+ * @param {string} avatarId
+ * @param {string} group
+ */
+function deleteGroup(avatarId, group) {
+    const meta = getMeta(avatarId);
+
+    meta.groups = meta.groups.filter(item => item !== group);
+    meta.collapsed = meta.collapsed.filter(item => item !== group);
+
+    for (const [file, value] of Object.entries(meta.groupOf)) {
+        if (value === group) {
+            delete meta.groupOf[file];
+        }
+    }
+
+    saveSettingsDebounced();
+}
+
+/**
+ * Moves a group one place earlier or later.
+ * @param {string} avatarId
+ * @param {string} group
+ * @param {number} delta -1 or +1.
+ */
+function moveGroup(avatarId, group, delta) {
+    const meta = getMeta(avatarId);
+    const from = meta.groups.indexOf(group);
+    const to = from + delta;
+
+    if (from === -1 || to < 0 || to >= meta.groups.length) {
+        return;
+    }
+
+    meta.groups.splice(to, 0, meta.groups.splice(from, 1)[0]);
+    saveSettingsDebounced();
+}
+
+/**
+ * Works out the whole gallery's order after some of it was rearranged on screen. A
+ * filtered or folded gallery only shows part of the list, so the images that were on
+ * screen take each other's places and the rest stay where they were.
+ * @param {string[]} full Every file, in the order before the change.
+ * @param {string[]} visible The files that were on screen, in their new order.
+ * @returns {string[]}
+ */
+function mergeOrder(full, visible) {
+    const shown = new Set(visible);
+    let next = 0;
+
+    return full.map(file => shown.has(file) ? visible[next++] : file);
 }
 
 /**
@@ -369,6 +765,11 @@ async function addImages(avatarId, files) {
             if (original) {
                 getMeta(avatarId).labels[savedName] = original;
             }
+
+            // The picture is already in memory, so its thumbnail costs no download.
+            const objectUrl = URL.createObjectURL(file);
+            await saveThumb(avatarId, savedName, objectUrl);
+            URL.revokeObjectURL(objectUrl);
 
             saved.push(savedName);
         } catch (error) {
@@ -433,11 +834,17 @@ async function deleteImage(avatarId, image) {
         return false;
     }
 
+    if (image.thumb && image.thumb !== image.url) {
+        deleteFile(image.thumb);
+    }
+
     galleryListings.delete(avatarId);
 
     const meta = getMeta(avatarId);
     delete meta.labels[image.file];
     delete meta.descriptions[image.file];
+    delete meta.groupOf[image.file];
+    meta.favorites = meta.favorites.filter(file => file !== image.file);
 
     if (Array.isArray(meta.order)) {
         meta.order = meta.order.filter(file => file !== image.file);
@@ -994,7 +1401,7 @@ async function openMessageImagePicker(messageId) {
         item.classList.toggle('pg-picker-current', image.file === current);
 
         const img = document.createElement('img');
-        img.src = image.url;
+        img.src = image.thumb || image.url;
         img.loading = 'lazy';
         img.alt = name;
 
@@ -1374,7 +1781,7 @@ async function addAndReport(avatarId, files) {
  * @param {string} avatarId
  */
 async function renderGallery(container, avatarId) {
-    const grid = container.querySelector('.pg-grid');
+    const body = container.querySelector('.pg-body');
     const count = container.querySelector('.pg-count');
     const header = container.querySelector('.pg-current-avatar');
     const meta = getMeta(avatarId);
@@ -1388,19 +1795,39 @@ async function renderGallery(container, avatarId) {
     const canDescribeAll = isDescriptionMode() || !getDescribeSetupProblem();
     container.querySelector('.pg-describe-all')?.classList.toggle('displayNone', !canDescribeAll);
 
-    grid.innerHTML = '';
-    grid.classList.add('pg-loading');
+    const compact = !!getSettings().compactGrid;
+    const density = container.querySelector('.pg-density');
+    container.classList.toggle('pg-compact', compact);
+
+    if (density) {
+        density.classList.toggle('fa-table-cells', !compact);
+        density.classList.toggle('fa-table-cells-large', compact);
+        density.title = compact ? t`Show larger tiles` : t`Show smaller tiles, to fit more on screen`;
+        density.setAttribute('aria-label', density.title);
+        density.setAttribute('aria-pressed', String(compact));
+    }
+
+    // jQuery UI keeps its own record of each grid, which outlives the nodes unless told.
+    $(body).find('.pg-grid').each(function () {
+        if ($(this).sortable('instance')) {
+            $(this).sortable('destroy');
+        }
+    });
+
+    body.innerHTML = '';
+    body.classList.add('pg-loading');
 
     const images = await listGallery(avatarId);
-    grid.classList.remove('pg-loading');
+    body.classList.remove('pg-loading');
     renderLockRow(container, avatarId);
 
     if (!images) {
         count.textContent = '';
+        container.querySelector('.pg-chips').innerHTML = '';
         const failed = document.createElement('div');
         failed.classList.add('pg-empty');
         failed.textContent = t`Could not read the gallery folder. Check the SillyTavern server log.`;
-        grid.appendChild(failed);
+        body.appendChild(failed);
         return;
     }
 
@@ -1415,85 +1842,342 @@ async function renderGallery(container, avatarId) {
     }
     container.querySelector('.pg-order-reset')?.classList.toggle('displayNone', !(Array.isArray(meta.order) && meta.order.length));
 
-    if (!images.length) {
+    // The group being looked at may have been renamed or deleted since it was chosen.
+    const view = activeGallery?.container === container ? activeGallery : null;
+
+    if (view && view.filter !== null && view.filter !== UNGROUPED && !meta.groups.includes(view.filter)) {
+        view.filter = null;
+    }
+
+    const filter = view?.filter ?? null;
+    renderChips(container, avatarId, images, filter);
+
+    if (!images.length && !meta.groups.length) {
         const empty = document.createElement('div');
         empty.classList.add('pg-empty');
         empty.textContent = t`No images yet. Use Add images, or drop image files onto this window.`;
-        grid.appendChild(empty);
+        body.appendChild(empty);
         return;
     }
 
-    for (const [index, image] of images.entries()) {
-        const tile = document.createElement('div');
-        // 'interactable' hands the tile to SillyTavern's keyboard layer: focusable, Enter and Space click.
-        tile.classList.add('pg-item', 'interactable');
-        tile.dataset.file = image.file;
-        tile.title = t`Click to use this image for the persona`;
-        tile.setAttribute('role', 'button');
-        tile.setAttribute('aria-label', t`Use ${image.label || image.file} for this persona`);
+    // Tile numbers count through the whole gallery, since slash commands use them.
+    const numbers = new Map(images.map((image, index) => [image.file, index + 1]));
 
-        if (meta.active === image.file) {
-            tile.classList.add('pg-active');
+    /** @type {{ group: string|undefined, images: GalleryImage[] }[]} */
+    const sections = [];
+
+    if (!meta.groups.length) {
+        sections.push({ group: undefined, images });
+    } else {
+        for (const group of meta.groups) {
+            sections.push({ group, images: images.filter(image => image.group === group) });
         }
 
-        const img = document.createElement('img');
-        img.src = image.url;
-        img.loading = 'lazy';
-        img.alt = image.label || image.file;
-        // The browser's own image drag would fight the tile reordering.
-        img.draggable = false;
-        tile.appendChild(img);
+        const loose = images.filter(image => image.group === UNGROUPED);
 
-        const badge = document.createElement('div');
-        badge.classList.add('pg-index');
-        badge.textContent = String(index + 1);
-        tile.appendChild(badge);
-
-        const label = document.createElement('div');
-        label.classList.add('pg-label');
-        label.textContent = image.label || t`Untitled`;
-        label.classList.toggle('pg-untitled', !image.label);
-
-        // On the label bar rather than with the hover actions, so it is always in view and
-        // shows at a glance which images have a description. Shown whatever the send
-        // setting, since {{galleryLook}} sends descriptions on its own.
-        const described = !!meta.descriptions[image.file]?.text;
-        const replaces = described && !!meta.descriptions[image.file]?.replaces;
-        const describe = document.createElement('i');
-        describe.className = `fa-solid ${replaces ? 'fa-masks-theater' : 'fa-align-left'} pg-action pg-describe interactable`;
-        describe.classList.toggle('pg-described', described);
-        describe.title = replaces
-            ? t`Replaces the persona description while applied. Click to read or edit it.`
-            : described ? t`Read or edit the description` : t`Write or generate a description`;
-        describe.setAttribute('role', 'button');
-        describe.setAttribute('aria-label', t`Description of ${image.label || image.file}`);
-
-        const footer = document.createElement('div');
-        footer.classList.add('pg-footer');
-        footer.append(label, describe);
-        tile.appendChild(footer);
-
-        const actions = document.createElement('div');
-        actions.classList.add('pg-actions');
-
-        const rename = document.createElement('i');
-        rename.className = 'fa-solid fa-tag pg-action pg-rename interactable';
-        rename.title = t`Set a label`;
-        rename.setAttribute('role', 'button');
-        rename.setAttribute('aria-label', t`Set a label for ${image.label || image.file}`);
-        actions.appendChild(rename);
-
-        const remove = document.createElement('i');
-        remove.className = 'fa-solid fa-trash-can pg-action pg-delete interactable';
-        remove.title = t`Delete this image`;
-        remove.setAttribute('role', 'button');
-        remove.setAttribute('aria-label', t`Delete ${image.label || image.file}`);
-        actions.appendChild(remove);
-
-        tile.appendChild(actions);
-        tile.addEventListener('click', event => onTileClick(event, container, avatarId, image));
-        grid.appendChild(tile);
+        if (loose.length || filter === UNGROUPED) {
+            sections.push({ group: UNGROUPED, images: loose });
+        }
     }
+
+    for (const section of sections) {
+        if (filter !== null && section.group !== filter) {
+            continue;
+        }
+
+        const grid = document.createElement('div');
+        grid.classList.add('pg-grid');
+
+        if (section.group === undefined) {
+            body.appendChild(grid);
+        } else {
+            // Looking at one group on its own, there is nothing to fold away.
+            const folded = filter === null && meta.collapsed.includes(section.group);
+            const wrapper = document.createElement('div');
+            wrapper.classList.add('pg-section');
+            wrapper.classList.toggle('pg-folded', folded);
+            grid.dataset.group = section.group;
+            grid.dataset.empty = t`No images here yet. Drag some in, or use an image's Move to a group button.`;
+            wrapper.append(buildSectionHead(container, avatarId, section.group, section.images.length, folded), grid);
+            body.appendChild(wrapper);
+
+            if (folded) {
+                continue;
+            }
+        }
+
+        setupGridSorting(container, avatarId, grid);
+
+        for (const image of section.images) {
+            grid.appendChild(buildTile(container, avatarId, image, numbers.get(image.file), meta));
+        }
+    }
+
+    ensureThumbs(avatarId, images);
+}
+
+/**
+ * Paints the row of group chips above the grid: one to show everything, one per group,
+ * and one that makes a new group.
+ * @param {HTMLElement} container
+ * @param {string} avatarId
+ * @param {GalleryImage[]} images
+ * @param {string|null} filter The group on show, or null for all of them.
+ */
+function renderChips(container, avatarId, images, filter) {
+    const row = container.querySelector('.pg-chips');
+    const meta = getMeta(avatarId);
+    row.innerHTML = '';
+
+    const addChip = (text, value, total) => {
+        const chip = document.createElement('div');
+        chip.className = 'pg-chip interactable';
+        chip.tabIndex = 0;
+        chip.setAttribute('role', 'button');
+        chip.setAttribute('aria-pressed', String(filter === value));
+        chip.classList.toggle('pg-chip-active', filter === value);
+
+        const name = document.createElement('span');
+        name.textContent = text;
+        const number = document.createElement('small');
+        number.textContent = String(total);
+        chip.append(name, number);
+
+        chip.addEventListener('click', async () => {
+            if (activeGallery?.container === container) {
+                activeGallery.filter = value;
+                await renderGallery(container, avatarId);
+            }
+        });
+
+        row.appendChild(chip);
+    };
+
+    if (meta.groups.length) {
+        addChip(t`All`, null, images.length);
+
+        for (const group of meta.groups) {
+            addChip(group, group, images.filter(image => image.group === group).length);
+        }
+
+        const loose = images.filter(image => image.group === UNGROUPED).length;
+
+        if (loose) {
+            addChip(t`Ungrouped`, UNGROUPED, loose);
+        }
+    }
+
+    const add = document.createElement('div');
+    add.className = 'pg-chip pg-chip-new interactable';
+    add.tabIndex = 0;
+    add.title = t`Make a group, to keep a set of images together`;
+    add.setAttribute('role', 'button');
+    add.innerHTML = '<i class="fa-solid fa-folder-plus"></i>';
+    const addText = document.createElement('span');
+    addText.textContent = t`New group`;
+    add.appendChild(addText);
+
+    add.addEventListener('click', async () => {
+        if (await createGroup(avatarId) && activeGallery?.container === container) {
+            await renderGallery(container, avatarId);
+        }
+    });
+
+    row.appendChild(add);
+}
+
+/**
+ * Builds the heading of a group's section: its name, which folds it, and its buttons.
+ * @param {HTMLElement} container
+ * @param {string} avatarId
+ * @param {string} group A group name, or an empty string for the ungrouped images.
+ * @param {number} total How many images the group holds.
+ * @param {boolean} folded
+ */
+function buildSectionHead(container, avatarId, group, total, folded) {
+    const meta = getMeta(avatarId);
+    const head = document.createElement('div');
+    head.classList.add('pg-section-head');
+
+    const toggle = document.createElement('div');
+    toggle.className = 'pg-section-toggle interactable';
+    toggle.tabIndex = 0;
+    toggle.setAttribute('role', 'button');
+    toggle.setAttribute('aria-expanded', String(!folded));
+    toggle.innerHTML = `<i class="fa-solid ${folded ? 'fa-chevron-right' : 'fa-chevron-down'} fa-fw"></i>`;
+
+    const name = document.createElement('span');
+    name.classList.add('pg-section-name');
+    name.textContent = group || t`Ungrouped`;
+    const number = document.createElement('small');
+    number.classList.add('opacity50p');
+    number.textContent = String(total);
+    toggle.append(name, number);
+
+    const redraw = async () => {
+        if (activeGallery?.container === container) {
+            await renderGallery(container, avatarId);
+        }
+    };
+
+    toggle.addEventListener('click', async () => {
+        meta.collapsed = meta.collapsed.includes(group)
+            ? meta.collapsed.filter(item => item !== group)
+            : [...meta.collapsed, group];
+        saveSettingsDebounced();
+        await redraw();
+    });
+
+    head.appendChild(toggle);
+
+    if (!group) {
+        return head;
+    }
+
+    const addButton = (icon, title, run) => {
+        const button = document.createElement('i');
+        button.className = `fa-solid ${icon} pg-section-action interactable`;
+        button.tabIndex = 0;
+        button.title = title;
+        button.setAttribute('role', 'button');
+        button.setAttribute('aria-label', `${title}: ${group}`);
+        button.addEventListener('click', async () => {
+            if (await run() !== false) {
+                await redraw();
+            }
+        });
+        head.appendChild(button);
+        return button;
+    };
+
+    const index = meta.groups.indexOf(group);
+    addButton('fa-arrow-up', t`Move this group up`, () => moveGroup(avatarId, group, -1))
+        .classList.toggle('pg-section-action-off', index === 0);
+    addButton('fa-arrow-down', t`Move this group down`, () => moveGroup(avatarId, group, 1))
+        .classList.toggle('pg-section-action-off', index === meta.groups.length - 1);
+
+    addButton('fa-pencil', t`Rename this group`, async () => {
+        const renamed = await renameGroup(avatarId, group);
+
+        if (renamed && activeGallery?.container === container && activeGallery.filter === group) {
+            activeGallery.filter = renamed;
+        }
+
+        return !!renamed;
+    });
+
+    addButton('fa-trash-can', t`Remove this group`, async () => {
+        if (total) {
+            const confirmed = await Popup.show.confirm(
+                t`Remove the group ${group}?`,
+                t`Its images stay in the gallery, in no group.`,
+            );
+
+            if (confirmed !== POPUP_RESULT.AFFIRMATIVE) {
+                return false;
+            }
+        }
+
+        deleteGroup(avatarId, group);
+    });
+
+    return head;
+}
+
+/**
+ * Builds one image's tile.
+ * @param {HTMLElement} container
+ * @param {string} avatarId
+ * @param {GalleryImage} image
+ * @param {number} number The image's place in the whole gallery, from 1.
+ * @param {object} meta The persona's gallery record.
+ */
+function buildTile(container, avatarId, image, number, meta) {
+    const name = image.label || image.file;
+    const tile = document.createElement('div');
+    // 'interactable' hands the tile to SillyTavern's keyboard layer: focusable, Enter and Space click.
+    tile.classList.add('pg-item', 'interactable');
+    tile.dataset.file = image.file;
+    tile.title = t`Click to use this image for the persona`;
+    tile.setAttribute('role', 'button');
+    tile.setAttribute('aria-label', t`Use ${name} for this persona`);
+
+    if (meta.active === image.file) {
+        tile.classList.add('pg-active');
+    }
+
+    const img = document.createElement('img');
+    img.src = image.thumb || image.url;
+    img.loading = 'lazy';
+    img.alt = name;
+    // The browser's own image drag would fight the tile reordering.
+    img.draggable = false;
+    tile.appendChild(img);
+
+    const badge = document.createElement('div');
+    badge.classList.add('pg-index');
+    badge.textContent = String(number);
+    tile.appendChild(badge);
+
+    const label = document.createElement('div');
+    label.classList.add('pg-label');
+    label.textContent = image.label || t`Untitled`;
+    label.classList.toggle('pg-untitled', !image.label);
+
+    const addAction = (parent, classes, title, ariaLabel) => {
+        const button = document.createElement('i');
+        button.className = `fa-solid ${classes} pg-action interactable`;
+        button.title = title;
+        button.setAttribute('role', 'button');
+        button.setAttribute('aria-label', ariaLabel);
+        parent.appendChild(button);
+        return button;
+    };
+
+    // On the label bar rather than with the hover actions, so it is always in view and
+    // shows at a glance which images have a description. Shown whatever the send
+    // setting, since {{galleryLook}} sends descriptions on its own.
+    const described = !!meta.descriptions[image.file]?.text;
+    const replaces = described && !!meta.descriptions[image.file]?.replaces;
+    const footer = document.createElement('div');
+    footer.classList.add('pg-footer');
+    footer.appendChild(label);
+
+    addAction(
+        footer,
+        `${replaces ? 'fa-masks-theater' : 'fa-align-left'} pg-describe`,
+        replaces
+            ? t`Replaces the persona description while applied. Click to read or edit it.`
+            : described ? t`Read or edit the description` : t`Write or generate a description`,
+        t`Description of ${name}`,
+    ).classList.toggle('pg-described', described);
+
+    // Stands in for the hover buttons where there is no hover, or no room for them.
+    addAction(footer, 'fa-ellipsis-vertical pg-more', t`Label, group, description, delete`, t`More for ${name}`);
+    tile.appendChild(footer);
+
+    const top = document.createElement('div');
+    top.classList.add('pg-top');
+
+    const actions = document.createElement('div');
+    actions.classList.add('pg-actions');
+    addAction(actions, 'fa-tag pg-rename', t`Set a label`, t`Set a label for ${name}`);
+    addAction(actions, 'fa-folder pg-group', t`Move to a group`, t`Move ${name} to a group`);
+    addAction(actions, 'fa-trash-can pg-delete', t`Delete this image`, t`Delete ${name}`);
+    top.appendChild(actions);
+
+    const star = addAction(
+        top,
+        'fa-star pg-fav',
+        image.favorite ? t`Starred: shown in the chat bar menu. Click to unstar.` : t`Star it, to show it in the chat bar menu`,
+        image.favorite ? t`Unstar ${name}` : t`Star ${name}`,
+    );
+    star.classList.toggle('pg-fav-on', !!image.favorite);
+    star.setAttribute('aria-pressed', String(!!image.favorite));
+
+    tile.appendChild(top);
+    tile.addEventListener('click', event => onTileClick(event, container, avatarId, image));
+    return tile;
 }
 
 /**
@@ -1536,19 +2220,104 @@ async function onTileClick(event, container, avatarId, image) {
         return;
     }
 
-    if (target.classList.contains('pg-describe')) {
-        event.stopPropagation();
-        await openDescriptionEditor(avatarId, image);
+    const action = ['describe', 'rename', 'group', 'delete', 'fav', 'more'].find(name => target.classList.contains(`pg-${name}`));
 
-        if (activeGallery?.container === container) {
-            await renderGallery(container, avatarId);
-        }
-
+    if (!action) {
+        // applyImage repaints the open gallery, including the header avatar.
+        await applyImage(avatarId, image);
         return;
     }
 
-    if (target.classList.contains('pg-rename')) {
-        event.stopPropagation();
+    event.stopPropagation();
+    await runTileAction(action === 'more' ? await openTileMenu(image) : action, container, avatarId, image);
+}
+
+/**
+ * Lists a tile's actions as full-width buttons, for touch screens and small tiles.
+ * @param {GalleryImage} image
+ * @returns {Promise<string|null>} The action picked, or null.
+ */
+async function openTileMenu(image) {
+    return await pickFromList(image.label || image.file, [
+        ['rename', 'fa-tag', t`Set a label`],
+        ['group', 'fa-folder', t`Move to a group`],
+        ['describe', 'fa-align-left', t`Description`],
+        ['delete', 'fa-trash-can', t`Delete this image`],
+    ]);
+}
+
+/**
+ * Shows a short list of choices as buttons.
+ * @param {string} title
+ * @param {string[][]} options Each a value, an icon class and the text shown.
+ * @param {string|null} [current] The value to mark as the one in force.
+ * @returns {Promise<string|null>} The value picked, or null.
+ */
+async function pickFromList(title, options, current = null) {
+    let chosen = null;
+
+    // Built from nodes, not markup: labels and group names are user text.
+    const content = document.createElement('div');
+    content.classList.add('pg-choice-list');
+
+    const heading = document.createElement('h3');
+    heading.textContent = title;
+    content.appendChild(heading);
+
+    const popup = new Popup(content, POPUP_TYPE.TEXT, '', { okButton: false, cancelButton: t`Cancel` });
+
+    for (const [value, icon, text] of options) {
+        const button = document.createElement('div');
+        button.className = 'menu_button menu_button_icon interactable';
+        button.tabIndex = 0;
+        button.setAttribute('role', 'button');
+        button.classList.toggle('pg-choice-current', value === current);
+
+        const glyph = document.createElement('i');
+        glyph.className = `fa-solid ${icon} fa-fw`;
+        const caption = document.createElement('span');
+        caption.textContent = text;
+        button.append(glyph, caption);
+
+        button.addEventListener('click', () => {
+            chosen = value;
+            popup.complete(POPUP_RESULT.AFFIRMATIVE);
+        });
+
+        content.appendChild(button);
+    }
+
+    await popup.show();
+    return popup.result === POPUP_RESULT.AFFIRMATIVE ? chosen : null;
+}
+
+/**
+ * Carries out one of a tile's actions and redraws the gallery.
+ * @param {string|null} action
+ * @param {HTMLElement} container
+ * @param {string} avatarId
+ * @param {GalleryImage} image
+ */
+async function runTileAction(action, container, avatarId, image) {
+    const redraw = async () => {
+        if (activeGallery?.container === container) {
+            await renderGallery(container, avatarId);
+        }
+    };
+
+    if (action === 'fav') {
+        toggleFavorite(avatarId, image.file);
+        await redraw();
+        return;
+    }
+
+    if (action === 'describe') {
+        await openDescriptionEditor(avatarId, image);
+        await redraw();
+        return;
+    }
+
+    if (action === 'rename') {
         const value = await Popup.show.input(t`Label for this image`, null, image.label);
 
         if (value === null) {
@@ -1565,13 +2334,39 @@ async function onTileClick(event, container, avatarId, image) {
         }
 
         saveSettingsDebounced();
-        await renderGallery(container, avatarId);
+        await redraw();
         return;
     }
 
-    if (target.classList.contains('pg-delete')) {
-        event.stopPropagation();
+    if (action === 'group') {
+        const meta = getMeta(avatarId);
+        // Neither can be typed as a group name, so they cannot clash with one.
+        const NEW_GROUP = '\n new';
+        const NO_GROUP = '\n none';
+        const current = groupOfFile(meta, image.file);
 
+        const picked = await pickFromList(t`Group for ${image.label || image.file}`, [
+            ...meta.groups.map(group => [group, 'fa-folder', group]),
+            [NO_GROUP, 'fa-folder-minus', t`No group`],
+            [NEW_GROUP, 'fa-folder-plus', t`New group…`],
+        ], current || NO_GROUP);
+
+        if (picked === null) {
+            return;
+        }
+
+        const group = picked === NEW_GROUP ? await createGroup(avatarId) : picked === NO_GROUP ? UNGROUPED : picked;
+
+        if (group === null) {
+            return;
+        }
+
+        setImageGroup(avatarId, image.file, group);
+        await redraw();
+        return;
+    }
+
+    if (action === 'delete') {
         if (getSettings().confirmDelete) {
             const confirmed = await Popup.show.confirm(
                 t`Delete this image?`,
@@ -1584,12 +2379,8 @@ async function onTileClick(event, container, avatarId, image) {
         }
 
         await deleteImage(avatarId, image);
-        await renderGallery(container, avatarId);
-        return;
+        await redraw();
     }
-
-    // applyImage repaints the open gallery, including the header avatar.
-    await applyImage(avatarId, image);
 }
 
 /**
@@ -1963,10 +2754,12 @@ async function openGallery(avatarId) {
             </div>
             <div class="pg-export menu_button fa-solid fa-file-export" role="button"></div>
             <div class="pg-import menu_button fa-solid fa-file-import" role="button"></div>
+            <div class="pg-density menu_button fa-solid fa-table-cells" role="button"></div>
             <div class="pg-close menu_button fa-solid fa-xmark" role="button"></div>
         </div>
         <div class="pg-replace-note displayNone"></div>
-        <div class="pg-grid"></div>
+        <div class="pg-chips"></div>
+        <div class="pg-body"></div>
         <div class="pg-locks flex-container alignitemscenter">
             <span class="pg-locks-label opacity50p"></span>
             <div class="pg-lock menu_button menu_button_icon" data-scope="default">
@@ -1996,7 +2789,7 @@ async function openGallery(avatarId) {
     container.querySelector('.pg-close').setAttribute('aria-label', t`Close the gallery`);
     container.querySelector('.pg-locks-label').textContent = t`Pin the current image to:`;
     container.querySelector('.pg-hint').textContent =
-        t`Click an image to make it this persona's avatar. Drag images to arrange them. Drop image files here to add them.`;
+        t`Click an image to make it this persona's avatar. Star the ones the chat bar menu should show. Drag images to arrange them or to move them between groups. Drop image files here to add them.`;
 
     const lockLabels = {
         default: t`Default`,
@@ -2056,6 +2849,12 @@ async function openGallery(avatarId) {
 
     container.querySelector('.pg-export').addEventListener('click', () => exportGallery(avatarId));
 
+    container.querySelector('.pg-density').addEventListener('click', async () => {
+        getSettings().compactGrid = !getSettings().compactGrid;
+        saveSettingsDebounced();
+        await renderGallery(container, avatarId);
+    });
+
     container.querySelector('.pg-import').addEventListener('click', async () => {
         if (await importGallery(avatarId) && activeGallery?.container === container) {
             await renderGallery(container, avatarId);
@@ -2076,7 +2875,7 @@ async function openGallery(avatarId) {
         await renderGallery(container, avatarId);
     });
 
-    activeGallery = { container, avatarId };
+    activeGallery = { container, avatarId, filter: null };
 
     const popup = new Popup(container, POPUP_TYPE.DISPLAY, '', {
         wider: true,
@@ -2093,8 +2892,11 @@ async function openGallery(avatarId) {
     // half off the top corner and no backdrop to tap, so the gallery brings its own.
     container.querySelector('.pg-close').addEventListener('click', () => popup.complete(POPUP_RESULT.CANCELLED));
 
+    // Shown first, drawn second: until it is shown the popup's content sits in a template
+    // document, where jQuery UI cannot measure the grids it is asked to make sortable.
+    const closed = popup.show();
     await renderGallery(container, avatarId);
-    await popup.show();
+    await closed;
 }
 
 /**
@@ -2107,16 +2909,50 @@ async function openGallery(avatarId) {
  * @param {string} avatarId
  */
 function setupReordering(container, avatarId) {
-    const grid = container.querySelector('.pg-grid');
+    const body = container.querySelector('.pg-body');
 
     // On a touch screen a swipe across the grid has to scroll it, so tiles are moved by
-    // their number badge instead.
-    const touch = !!window.matchMedia?.('(pointer: coarse)').matches;
+    // their number badge instead, and the buttons that otherwise wait for a hover go
+    // behind a button that is always there.
+    const touch = !!window.matchMedia?.('(pointer: coarse)').matches || !!window.matchMedia?.('(hover: none)').matches;
     container.classList.toggle('pg-touch', touch);
 
+    // Ctrl and the arrow keys move a focused tile, for anyone not using a mouse.
+    body.addEventListener('keydown', event => {
+        const tile = event.target instanceof HTMLElement ? event.target.closest('.pg-item') : null;
+
+        if (!(tile instanceof HTMLElement) || !(event.ctrlKey || event.metaKey) || !['ArrowLeft', 'ArrowRight'].includes(event.key)) {
+            return;
+        }
+
+        event.preventDefault();
+        event.stopPropagation();
+
+        const arrangement = readArrangement(container);
+        const section = arrangement.find(item => item.files.includes(tile.dataset.file));
+        const from = section.files.indexOf(tile.dataset.file);
+        const to = from + (event.key === 'ArrowLeft' ? -1 : 1);
+
+        if (to < 0 || to >= section.files.length) {
+            return;
+        }
+
+        section.files.splice(to, 0, section.files.splice(from, 1)[0]);
+        saveArrangement(container, avatarId, arrangement, tile.dataset.file);
+    });
+}
+
+/**
+ * Makes one grid's tiles draggable, within it and into the other groups' grids.
+ * @param {HTMLElement} container
+ * @param {string} avatarId
+ * @param {HTMLElement} grid
+ */
+function setupGridSorting(container, avatarId, grid) {
     $(grid).sortable({
         items: '> .pg-item',
-        handle: touch ? '.pg-index' : false,
+        handle: container.classList.contains('pg-touch') ? '.pg-index' : false,
+        connectWith: '.persona-gallery-popup .pg-grid',
         distance: 6,
         tolerance: 'pointer',
         cursor: 'grabbing',
@@ -2126,13 +2962,13 @@ function setupReordering(container, avatarId) {
             tileDragged = true;
         },
         stop: () => {
-            const files = [...grid.querySelectorAll('.pg-item')].map(tile => tile.dataset.file);
+            const arrangement = readArrangement(container);
 
             // The click that ends a drag arrives after this and must not apply the image.
             // Saving waits too, so the grid is not rebuilt while jQuery UI is still tidying up.
             setTimeout(() => {
                 tileDragged = false;
-                saveOrder(container, avatarId, files);
+                saveArrangement(container, avatarId, arrangement);
             });
         },
     });
@@ -2145,40 +2981,47 @@ function setupReordering(container, avatarId) {
     if (sortable) {
         sortable._isFloating = () => true;
     }
-
-    // Ctrl and the arrow keys move a focused tile, for anyone not using a mouse.
-    grid.addEventListener('keydown', event => {
-        const tile = event.target instanceof HTMLElement ? event.target.closest('.pg-item') : null;
-
-        if (!tile || !(event.ctrlKey || event.metaKey) || !['ArrowLeft', 'ArrowRight'].includes(event.key)) {
-            return;
-        }
-
-        event.preventDefault();
-        event.stopPropagation();
-
-        const files = [...grid.querySelectorAll('.pg-item')].map(item => item.dataset.file);
-        const from = files.indexOf(tile.dataset.file);
-        const to = from + (event.key === 'ArrowLeft' ? -1 : 1);
-
-        if (to < 0 || to >= files.length) {
-            return;
-        }
-
-        files.splice(to, 0, files.splice(from, 1)[0]);
-        saveOrder(container, avatarId, files, tile.dataset.file);
-    });
 }
 
 /**
- * Stores the persona's own image order and redraws the gallery in it.
+ * Reads which images are on screen, grid by grid, in the order they are shown.
+ * @param {HTMLElement} container
+ * @returns {{ group: string|undefined, files: string[] }[]} `group` is undefined in a gallery with no groups.
+ */
+function readArrangement(container) {
+    return [...container.querySelectorAll('.pg-grid')].map(grid => ({
+        group: /** @type {HTMLElement} */ (grid).dataset.group,
+        files: [...grid.querySelectorAll('.pg-item')].map(tile => /** @type {HTMLElement} */ (tile).dataset.file),
+    }));
+}
+
+/**
+ * Stores the persona's own image order, and the group each image was left in, then
+ * redraws the gallery.
  * @param {HTMLElement} container
  * @param {string} avatarId
- * @param {string[]} files
+ * @param {{ group: string|undefined, files: string[] }[]} arrangement
  * @param {string|null} [focusFile] Tile to focus afterwards, when moved by keyboard.
  */
-async function saveOrder(container, avatarId, files, focusFile = null) {
-    getMeta(avatarId).order = files;
+async function saveArrangement(container, avatarId, arrangement, focusFile = null) {
+    const meta = getMeta(avatarId);
+    const full = (getCachedGallery(avatarId) ?? []).map(image => image.file);
+
+    for (const { group, files } of arrangement) {
+        if (group === undefined) {
+            continue;
+        }
+
+        for (const file of files) {
+            if (group && meta.groups.includes(group)) {
+                meta.groupOf[file] = group;
+            } else {
+                delete meta.groupOf[file];
+            }
+        }
+    }
+
+    meta.order = mergeOrder(full, arrangement.flatMap(item => item.files));
     saveSettingsDebounced();
 
     if (activeGallery?.container !== container) {
@@ -2239,6 +3082,8 @@ async function exportGallery(avatarId) {
                 file: image.file,
                 label: meta.labels[image.file] || null,
                 description: meta.descriptions[image.file] ?? null,
+                group: image.group || null,
+                favorite: !!image.favorite,
                 data: await getBase64Async(await response.blob()),
             });
         }
@@ -2252,6 +3097,7 @@ async function exportGallery(avatarId) {
             fallback: files.has(meta.fallback) ? meta.fallback : null,
             locks: Object.fromEntries(Object.entries(meta.locks).filter(([, file]) => files.has(file))),
             order: Array.isArray(meta.order) && meta.order.length ? images.map(image => image.file) : null,
+            groups: [...meta.groups],
             images: entries,
         };
 
@@ -2428,6 +3274,37 @@ function applyImportedMeta(meta, bundle, names, before) {
                 ...(description.edited ? { edited: true } : {}),
                 ...(description.replaces ? { replaces: true } : {}),
             };
+        }
+    }
+
+    // Groups come across by name, in the export's order, after any this gallery already has.
+    // An image that is already in a group here stays in it.
+    const groupNames = [
+        ...(Array.isArray(bundle.groups) ? bundle.groups : []),
+        ...bundle.images.map(entry => entry?.group),
+    ].filter(name => typeof name === 'string' && name.trim()).map(name => name.trim().slice(0, 40));
+
+    for (const name of groupNames) {
+        if (!findGroup(meta, name)) {
+            meta.groups.push(name);
+        }
+    }
+
+    for (const entry of bundle.images) {
+        const file = mapped(entry?.file);
+
+        if (!file) {
+            continue;
+        }
+
+        const group = typeof entry.group === 'string' ? findGroup(meta, entry.group.slice(0, 40)) : null;
+
+        if (group && !meta.groupOf[file]) {
+            meta.groupOf[file] = group;
+        }
+
+        if (entry.favorite && !meta.favorites.includes(file)) {
+            meta.favorites.push(file);
         }
     }
 
@@ -3035,12 +3912,18 @@ async function openSwitcher() {
         const menu = document.createElement('div');
         menu.id = 'personaGallerySwitcherMenu';
 
+        // Once any image is starred the menu shows only those, so a large gallery stays
+        // a short list here. The three dots still open all of it.
+        const starred = images.filter(image => image.favorite);
+        const shown = starred.length ? starred : images;
+        ensureThumbs(avatarId, shown);
+
         const list = document.createElement('ul');
         list.className = 'list-group';
         list.setAttribute('role', 'menu');
         list.setAttribute('aria-label', t`Images for ${personaName(avatarId)}`);
 
-        for (const image of images) {
+        for (const image of shown) {
             const name = image.label || image.file;
             const item = document.createElement('li');
             item.className = 'list-group-item interactable';
@@ -3051,7 +3934,7 @@ async function openSwitcher() {
             item.classList.toggle('pg-switcher-active', meta.active === image.file);
 
             const img = document.createElement('img');
-            img.src = image.url;
+            img.src = image.thumb || image.url;
             img.loading = 'lazy';
             img.alt = name;
             item.appendChild(img);
@@ -3071,7 +3954,11 @@ async function openSwitcher() {
         const more = document.createElement('li');
         more.className = 'list-group-item interactable pg-switcher-more fa-solid fa-ellipsis';
         more.tabIndex = 0;
-        more.title = images.length ? t`Open the full gallery` : t`No images yet. Open the gallery to add some.`;
+        more.title = !images.length
+            ? t`No images yet. Open the gallery to add some.`
+            : starred.length && starred.length < images.length
+                ? t`Open the full gallery (${images.length} images; this menu shows the starred ones)`
+                : t`Open the full gallery`;
         more.setAttribute('role', 'menuitem');
         more.setAttribute('aria-label', t`Open the full gallery`);
         more.addEventListener('click', async () => {

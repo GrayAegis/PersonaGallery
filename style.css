@@ -70,8 +70,135 @@
     align-content: start;
 }
 
-.persona-gallery-popup .pg-grid.pg-loading {
+.persona-gallery-popup .pg-body {
+    display: flex;
+    flex-direction: column;
+    gap: 12px;
+}
+
+.persona-gallery-popup .pg-body.pg-loading {
     opacity: 0.4;
+}
+
+/* Smaller tiles, so more of a large gallery fits: four across on a phone. */
+.persona-gallery-popup.pg-compact .pg-grid {
+    grid-template-columns: repeat(auto-fill, minmax(76px, 1fr));
+    gap: 6px;
+}
+
+/* A group's grid stays a drop target while it is empty. */
+.persona-gallery-popup .pg-section .pg-grid {
+    min-height: 56px;
+}
+
+.persona-gallery-popup .pg-section.pg-folded .pg-grid {
+    display: none;
+}
+
+.persona-gallery-popup .pg-grid[data-empty]:empty::before {
+    content: attr(data-empty);
+    grid-column: 1 / -1;
+    padding: 16px 8px;
+    border: 1px dashed var(--SmartThemeBorderColor);
+    border-radius: 8px;
+    font-size: 0.85em;
+    text-align: center;
+    opacity: 0.6;
+}
+
+/* Group chips: tap one to see only that group. */
+.persona-gallery-popup .pg-chips {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 6px;
+}
+
+.persona-gallery-popup .pg-chip {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    min-height: 30px;
+    padding: 3px 10px;
+    border: 1px solid var(--SmartThemeBorderColor);
+    border-radius: 15px;
+    font-size: 0.9em;
+    cursor: pointer;
+    background-color: var(--black30a);
+}
+
+.persona-gallery-popup .pg-chip small {
+    opacity: 0.6;
+}
+
+.persona-gallery-popup .pg-chip:hover {
+    border-color: var(--SmartThemeQuoteColor);
+}
+
+.persona-gallery-popup .pg-chip.pg-chip-active {
+    border-color: var(--golden);
+    color: var(--golden);
+}
+
+.persona-gallery-popup .pg-chip.pg-chip-new {
+    border-style: dashed;
+    opacity: 0.7;
+}
+
+.persona-gallery-popup .pg-chip.pg-chip-new:hover {
+    opacity: 1;
+}
+
+.persona-gallery-popup .pg-section {
+    display: flex;
+    flex-direction: column;
+    gap: 6px;
+}
+
+.persona-gallery-popup .pg-section-head {
+    display: flex;
+    align-items: center;
+    gap: 4px;
+    padding-bottom: 2px;
+    border-bottom: 1px solid var(--SmartThemeBorderColor);
+}
+
+.persona-gallery-popup .pg-section-toggle {
+    flex: 1;
+    min-width: 0;
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    padding: 4px 0;
+    cursor: pointer;
+}
+
+.persona-gallery-popup .pg-section-name {
+    font-weight: bold;
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+}
+
+.persona-gallery-popup .pg-section-action {
+    flex: 0 0 auto;
+    width: 30px;
+    height: 30px;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    border-radius: 4px;
+    font-size: 0.85em;
+    cursor: pointer;
+    opacity: 0.5;
+}
+
+.persona-gallery-popup .pg-section-action:hover {
+    opacity: 1;
+    color: var(--SmartThemeQuoteColor);
+}
+
+.persona-gallery-popup .pg-section-action.pg-section-action-off {
+    visibility: hidden;
 }
 
 .persona-gallery-popup .pg-empty {
@@ -183,18 +310,103 @@
     font-style: italic;
 }
 
-.persona-gallery-popup .pg-actions {
+.persona-gallery-popup .pg-top {
     position: absolute;
     top: 4px;
     right: 4px;
+    display: flex;
+    gap: 4px;
+}
+
+.persona-gallery-popup .pg-actions {
     display: flex;
     gap: 4px;
     opacity: 0;
     transition: opacity 0.15s;
 }
 
-.persona-gallery-popup .pg-item:hover .pg-actions {
+.persona-gallery-popup .pg-item:hover .pg-actions,
+.persona-gallery-popup .pg-item:focus-within .pg-actions {
     opacity: 1;
+}
+
+/* The star is always in view: dim until the image is starred. */
+.persona-gallery-popup .pg-fav {
+    color: var(--SmartThemeBodyColor);
+    opacity: 0.55;
+}
+
+.persona-gallery-popup .pg-fav:hover {
+    opacity: 1;
+}
+
+.persona-gallery-popup .pg-fav.pg-fav-on {
+    opacity: 1;
+    color: var(--golden);
+}
+
+/* Where there is no hover, or the tiles are too small for a row of buttons, the same
+   actions sit behind one button on the label bar. */
+.persona-gallery-popup .pg-footer .pg-more {
+    display: none;
+    flex: 0 0 auto;
+    background-color: transparent;
+}
+
+.persona-gallery-popup.pg-touch .pg-footer .pg-more,
+.persona-gallery-popup.pg-compact .pg-footer .pg-more {
+    display: flex;
+}
+
+.persona-gallery-popup.pg-touch .pg-actions,
+.persona-gallery-popup.pg-compact .pg-actions {
+    display: none;
+}
+
+.persona-gallery-popup.pg-touch .pg-action {
+    width: 28px;
+    height: 28px;
+    font-size: 0.9em;
+}
+
+.persona-gallery-popup.pg-compact .pg-footer {
+    padding-left: 4px;
+}
+
+.persona-gallery-popup.pg-compact .pg-footer .pg-describe {
+    display: none;
+}
+
+.persona-gallery-popup.pg-compact .pg-label {
+    font-size: 0.75em;
+}
+
+.persona-gallery-popup.pg-compact.pg-touch .pg-index {
+    min-width: 24px;
+    padding: 3px 6px;
+}
+
+/* A short list of choices as full-width buttons: a tile's actions, or its group. */
+.pg-choice-list {
+    display: flex;
+    flex-direction: column;
+    gap: 6px;
+}
+
+.pg-choice-list h3 {
+    overflow-wrap: anywhere;
+}
+
+.pg-choice-list .menu_button {
+    justify-content: flex-start;
+    width: 100%;
+    min-height: 40px;
+    margin: 0;
+}
+
+.pg-choice-list .menu_button.pg-choice-current {
+    border-color: var(--golden);
+    color: var(--golden);
 }
 
 .persona-gallery-popup .pg-action {

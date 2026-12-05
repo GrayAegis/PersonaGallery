@@ -6,6 +6,6 @@
     "js": "index.js",
     "css": "style.css",
     "author": "Ethan",
-    "version": "1.10.1",
+    "version": "1.11.0",
     "auto_update": false
 }
